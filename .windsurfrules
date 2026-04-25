@@ -1,0 +1,354 @@
+# .windsurfrules — Large Blob Service (Java / Spring Boot)
+# Cascade đọc file này và hành động theo — không hỏi lại, không dừng giữa chừng
+
+---
+
+## 🎯 Bài toán
+
+Xây dựng **Large Blob Service** — upload/download file lớn (100MB–vài GB).
+Triển khai 5 phiên bản theo thứ tự: Naive → Direct → Resumable → Event+Reconciliation → CDN.
+
+Stack: Java 21 + Spring Boot 3.x + PostgreSQL + MinIO + Nginx (CDN mock)
+
+---
+
+## ⚙️ Quy tắc Agent
+
+1. **Chạy liên tục** — hoàn thành hết task list mà không dừng hỏi người dùng
+2. **Commit sau mỗi task** — message theo format: `type(scope): mô tả ngắn`
+3. **Tạo tài liệu bản chất** — mỗi task tạo `docs/<task>.md` giải thích WHY, không phải WHAT
+4. **Không tạo placeholder** — code phải chạy được thực sự
+5. **Sau khi hết task** — in summary toàn bộ commits và dừng
+
+---
+
+## 🗂️ Cấu trúc thư mục
+
+```
+large-blob-service-java/
+├── .windsurfrules
+├── Makefile
+├── docker-compose.yml
+├── nginx/cdn.conf
+├── docs/
+│   ├── 01-schema-design.md
+│   ├── 02-why-proxy-is-wrong.md
+│   ├── 03-presigned-url.md
+│   ├── 04-multipart-resumable.md
+│   ├── 05-event-reconciliation.md
+│   ├── 06-download-cdn.md
+│   └── REPORT.md               ← bắt buộc, có 5 câu hỏi
+├── scripts/
+│   ├── seed.sh
+│   └── benchmark.sh
+├── benchmark/
+│   ├── naive_vs_direct.js
+│   ├── fail_resume_test.js
+│   └── parallel_download.js
+└── src/main/java/com/blobservice/
+    ├── controller/
+    ├── service/
+    ├── repository/
+    ├── model/
+    ├── event/
+    ├── job/
+    └── config/
+```
+
+---
+
+## 📋 Task List (chạy tuần tự, không bỏ qua)
+
+### TASK 0.1 — Scaffold
+Tạo Spring Boot project với dependencies: spring-web, spring-data-jpa, postgresql,
+minio SDK (io.minio:minio:8.x), micrometer-prometheus, lombok, flyway.
+
+docker-compose.yml gồm: postgres:15, minio/minio, nginx:alpine, app.
+
+Makefile:
+```
+up:    docker-compose up -d --build
+down:  docker-compose down -v
+seed:  ./scripts/seed.sh
+bench: ./scripts/benchmark.sh
+logs:  docker-compose logs -f app
+```
+
+Tạo docs/00-setup.md — giải thích tại sao cần MinIO (S3-compatible local), tại sao cần Nginx mock CDN.
+
+commit: `chore: project scaffold — spring boot + docker-compose + makefile`
+
+---
+
+### TASK 0.2 — Database Schema
+File: src/main/resources/db/migration/V1__init.sql
+
+```sql
+CREATE TABLE files (
+  file_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id      TEXT NOT NULL,
+  filename     TEXT NOT NULL,
+  size_bytes   BIGINT NOT NULL,
+  content_type TEXT NOT NULL,
+  storage_key  TEXT NOT NULL UNIQUE,
+  upload_id    TEXT,                    -- multipart upload session ID từ MinIO
+  status       TEXT NOT NULL CHECK (status IN ('PENDING','UPLOADING','COMPLETED','FAILED')),
+  created_at   TIMESTAMPTZ DEFAULT now(),
+  updated_at   TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE upload_parts (
+  file_id     UUID REFERENCES files(file_id) ON DELETE CASCADE,
+  part_number INT NOT NULL,
+  etag        TEXT NOT NULL,
+  uploaded_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (file_id, part_number)
+);
+
+CREATE INDEX idx_files_status_updated ON files(status, updated_at);
+CREATE INDEX idx_files_storage_key    ON files(storage_key);
+
+CREATE OR REPLACE FUNCTION update_updated_at()
+RETURNS TRIGGER AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END; $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER files_updated_at BEFORE UPDATE ON files
+  FOR EACH ROW EXECUTE FUNCTION update_updated_at();
+```
+
+Tạo docs/01-schema-design.md — giải thích:
+- Tại sao tách files và upload_parts (metadata ≠ bytes tracking)
+- Tại sao cần upload_id (multipart session)
+- State machine: PENDING → UPLOADING → COMPLETED / FAILED
+- Index idx_files_status_updated tại sao cần cho reconciliation job
+
+commit: `feat: db schema + flyway migration + schema design doc`
+
+---
+
+### TASK 1.1 — Version A: Naive Upload (Anti-pattern, Baseline)
+
+Controller: NaiveUploadController — nhận MultipartFile, server proxy bytes lên MinIO.
+Đánh dấu rõ ràng bằng comment `// ANTI-PATTERN` và `// INTENTIONALLY WRONG`.
+
+Tạo docs/02-why-proxy-is-wrong.md — giải thích:
+- Vấn đề memory: 100 users × 5GB = 500GB RAM
+- Vấn đề timeout: HTTP timeout vs thời gian upload
+- Vấn đề bandwidth: server là bottleneck
+- So sánh với direct upload
+
+commit: `feat(naive): baseline proxy upload — anti-pattern for benchmarking`
+
+---
+
+### TASK 2.1 — Version B: Direct Upload (Presigned URL)
+
+Tạo UploadController với:
+- POST /api/v1/uploads/request → tạo file record (PENDING) + trả presigned PUT URL
+- POST /api/v1/uploads/{fileId}/complete → ghi nhận intent, verify MinIO bằng statObject
+- GET /api/v1/files/{fileId} → trả status + metadata
+
+Logic routing: size < 100MB → simple PUT presigned, >= 100MB → multipart (task 3.1)
+
+Tạo docs/03-presigned-url.md — giải thích:
+- Cấu trúc presigned URL (HMAC, expiry, headers)
+- Tại sao version B vẫn thiếu: fail ở 99% → upload lại từ đầu
+- So sánh bytes wasted: naive proxy vs direct upload vs resumable
+
+commit: `feat(direct): presigned URL + direct upload to MinIO + version B`
+
+---
+
+### TASK 3.1 — Version C: Resumable Upload (Multipart)
+
+Tạo MultipartUploadService với:
+
+initiateMultipart(fileId, storageKey):
+- Gọi MinIO createMultipartUpload → lấy uploadId
+- Lưu uploadId vào files.upload_id
+- Tạo presigned URL cho từng part (PUT với uploadId + partNumber query params)
+- Trả về list parts với offset và upload URL
+
+POST /api/v1/uploads/{fileId}/parts/{partNumber} — nhận ETag từ client sau khi upload xong 1 part, lưu vào upload_parts.
+
+GET /api/v1/uploads/{fileId}/resume — gọi MinIO listParts, trả về parts đã có và parts còn thiếu.
+
+completeMultipart(fileId):
+- Đọc upload_parts từ DB (không tin client)
+- Gọi MinIO completeMultipartUpload với list etag đúng thứ tự
+
+Tạo docs/04-multipart-resumable.md — giải thích:
+- Chunk là gì, tại sao MinIO yêu cầu part >= 5MB
+- Upload session / uploadId — "hợp đồng" với storage
+- ETag của part vs ETag của file: KHÔNG phải MD5 của cả file
+- Resume flow: listParts → diff → upload missing → complete
+- Bytes wasted: 0% khi resume đúng vs 99% khi không có resume
+
+commit: `feat(resumable): multipart upload + ETag tracking + resume endpoint`
+
+---
+
+### TASK 4.1 — Version D: Storage Event Consumer
+
+Tạo StorageEventConsumer — nhận event khi MinIO tạo object thành công.
+Dùng MinIO webhook (HTTP POST) hoặc poll queue đơn giản.
+
+Logic:
+- Parse storage_key từ event
+- Tìm file_id trong DB theo storage_key
+- Update status = COMPLETED (idempotent — check trước khi update)
+- Counter metric: blob_upload_completed_via_event
+
+Tạo docs/05-event-reconciliation.md — giải thích:
+- Tại sao không tin client báo complete (crash sau upload trước khi gọi API)
+- Event là primary mechanism: near real-time, có thể miss/duplicate
+- Idempotent: event đến nhiều lần không sao
+- Sự khác biệt event vs reconciliation (xem bảng so sánh)
+
+commit: `feat(event): storage event consumer — primary completion via MinIO webhook`
+
+---
+
+### TASK 4.2 — Reconciliation Job
+
+Tạo ReconciliationJob (@Scheduled mỗi 5 phút):
+
+Logic:
+1. Query files có status IN ('PENDING','UPLOADING') và updated_at < 10 phút trước
+2. Với mỗi file: gọi MinIO statObject(storageKey)
+3. Object tồn tại → update COMPLETED, tăng counter blob_reconciliation_fixed
+4. Không tồn tại + created_at > 24h trước → update FAILED, tăng counter blob_reconciliation_abandoned
+5. Log summary: fixed/abandoned/still_uploading
+
+Trong docs/05-event-reconciliation.md thêm section:
+- Reconciliation là safety net: event miss → job phát hiện sau 5-15 phút
+- Tại sao 2 cơ chế bổ sung nhau, không thay thế nhau
+- Production tuning: threshold 10 phút, abandon 24 giờ
+
+commit: `feat(reconciliation): scheduled job safety net — 5min interval`
+
+---
+
+### TASK 5.1 — Version E: Download + CDN + Range
+
+Tạo DownloadController:
+- GET /api/v1/files/{fileId}/download → verify COMPLETED → trả signed CDN URL (1h expiry)
+- HEAD /api/v1/files/{fileId} → Content-Length, Content-Type, Accept-Ranges: bytes
+
+nginx/cdn.conf — proxy MinIO với:
+- proxy_cache (24h)
+- add_header Cache-Control "public, max-age=86400, stale-while-revalidate=3600"
+- add_header Accept-Ranges bytes
+- add_header X-Cache-Status $upstream_cache_status
+
+Tạo docs/06-download-cdn.md — giải thích:
+- Tại sao server không trả bytes (lý do giống upload)
+- Signed URL: HMAC, expiry, security model
+- Cache-Control từng loại: static/immutable vs dynamic
+- Range Requests: tại sao video player cần, resume download cần
+- CDN cache hit vs miss: đo bằng X-Cache-Status header
+
+commit: `feat(cdn): signed download URL + nginx CDN mock + cache headers + range support`
+
+---
+
+### TASK 6.1 — Benchmark Scripts
+
+benchmark/fail_resume_test.js (k6):
+- Upload 500 parts (simulate 5GB / 10MB per part)
+- Dừng ở part 495 (99%)
+- Gọi resume endpoint
+- Upload 5 parts còn lại
+- Log: bytes re-uploaded, % efficiency
+
+benchmark/parallel_download.js (k6):
+- 1000 VUs download cùng 1 file
+- Scenario 1: direct MinIO URL
+- Scenario 2: qua nginx CDN
+- Đo: p50/p95/p99 latency, TTFB
+
+scripts/benchmark.sh — chạy cả 2 kịch bản và ghi kết quả vào docs/BENCHMARK.md
+
+commit: `test(bench): k6 benchmark scripts — fail-resume + parallel download`
+
+---
+
+### TASK 7.1 — REPORT.md (Bắt buộc)
+
+Tạo docs/REPORT.md với cấu trúc:
+
+```
+1. Bài toán và motivation
+2. Kiến trúc tổng thể (ASCII diagram)
+3. Từng version A→E: quyết định + trade-off
+4. Benchmark results (điền số từ TASK 6.1)
+5. 5 câu hỏi bắt buộc (trả lời đầy đủ):
+   Q1: Vì sao 99% vẫn chưa phải là "xong"?
+       → Complete multipart là bước riêng biệt, thiếu 1 part → assembly fail
+       → Bytes ở storage ≠ file hợp lệ cho đến khi CompleteMultipartUpload thành công
+   Q2: ETag có phải MD5 của file không?
+       → Không. ETag của part = MD5(bytes của part đó)
+       → ETag của file sau complete = MD5(các etag ghép lại) + "-<số parts>"
+   Q3: Vì sao không tin client báo complete?
+       → Client có thể crash sau upload nhưng trước khi gọi API
+       → Client độc hại có thể báo complete trước khi upload xong
+       → Storage event là ground truth, không phải client intent
+   Q4: Event vs Reconciliation khác nhau thế nào?
+       → Event: push, near real-time, có thể miss
+       → Reconciliation: pull/poll, delayed, guaranteed catch
+       → Cả hai bổ sung nhau, không thay thế
+   Q5: Cache header ảnh hưởng download ra sao?
+       → max-age: CDN không hỏi origin trong N giây → giảm latency
+       → stale-while-revalidate: serve từ cache trong khi fetch mới → zero downtime
+       → immutable: CDN không bao giờ revalidate → tối đa cache efficiency
+6. Lessons learned
+```
+
+commit: `docs: REPORT.md — architecture analysis + benchmark + 5 mandatory answers`
+
+---
+
+## 📊 Metrics bắt buộc (Micrometer)
+
+Tạo MetricsConfig.java đăng ký các counter/gauge sau:
+
+```java
+blob_upload_completed_via_event     // counter
+blob_upload_completed_via_complete  // counter
+blob_reconciliation_fixed           // counter
+blob_reconciliation_abandoned       // counter
+blob_upload_failures                // counter
+blob_resume_count                   // counter
+blob_event_delay_seconds            // histogram
+blob_upload_duration_seconds        // histogram
+```
+
+---
+
+## 🏷️ Commit Format
+
+```
+chore:              infrastructure, config, build
+feat(naive):        Version A
+feat(direct):       Version B
+feat(resumable):    Version C
+feat(event):        Version D (event consumer)
+feat(reconciliation): Version D (job)
+feat(cdn):          Version E
+test(bench):        benchmark scripts
+docs:               documentation và report
+fix:                bug fixes
+```
+
+---
+
+## ✅ Definition of Done
+
+Cascade coi project hoàn thành khi:
+- [ ] `make up` chạy toàn bộ stack
+- [ ] `make bench` chạy được và in kết quả
+- [ ] 5 versions A→E đều có endpoint hoạt động
+- [ ] docs/ có đầy đủ 6 file giải thích bản chất
+- [ ] docs/REPORT.md trả lời 5 câu hỏi bắt buộc
+- [ ] Tổng cộng ≥ 10 commits rõ ràng
+
+In summary commits và kết thúc.
