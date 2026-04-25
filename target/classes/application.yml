@@ -61,6 +61,10 @@ management:
       prometheus:
         enabled: true
 
+cdn:
+  base-url: ${CDN_BASE_URL:http://localhost:8080/cdn}
+  enabled: ${CDN_ENABLED:true}
+
 logging:
   level:
     com.blobservice: DEBUG
